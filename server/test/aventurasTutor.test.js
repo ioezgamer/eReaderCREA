@@ -1,3 +1,4 @@
+import { fakeTutor } from "./fakeTutor.js";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { aventurasTutor } from "../src/aventurasTutor.js";
@@ -12,7 +13,7 @@ const user={email:"servicio@creanicaragua.org"};
 function service(result=plan) {
   const config=loadConfig({CREA_AVENTURAS_SERVICE_TOKEN:"service-test",AUTH_MODE:"google"});
   const calls=[];
-  const claude={messages:{parse:async params=>{calls.push(params);return {stop_reason:"end_turn",parsed_output:result,usage:{input_tokens:100,output_tokens:100}};}}};
+  const claude = fakeTutor(result, calls);
   return {config,calls,service:createService({config,store:new MemoryStore(),claude})};
 }
 test("el contrato rechaza identidad, niveles inventados y ids falsos",()=>{
@@ -47,7 +48,7 @@ test("acceso entre servidores exige su propio token y no depende de una sesion G
 });
 test("el tope diario de Aventuras es propio: no se agota con el limite por persona de 300",async()=>{
   const config=loadConfig({CREA_AVENTURAS_SERVICE_TOKEN:"service-test",AUTH_MODE:"google",USER_DAILY_LIMIT:"300",AVENTURAS_DAILY_LIMIT:"400"});
-  const claude={messages:{parse:async()=>({stop_reason:"end_turn",parsed_output:plan,usage:{input_tokens:1,output_tokens:1}})}};
+  const claude = fakeTutor(plan);
   const s=createService({config,store:new MemoryStore(),claude});
   const servicio={email:"aventuras-service@creanicaragua.org"};
   let ok=0;
@@ -58,7 +59,7 @@ test("el tope diario de Aventuras es propio: no se agota con el limite por perso
 });
 test("sin tope propio el limite por persona sigue aplicandose a las cuentas normales",async()=>{
   const config=loadConfig({AUTH_MODE:"google",USER_DAILY_LIMIT:"2"});
-  const claude={messages:{parse:async()=>({stop_reason:"end_turn",parsed_output:plan,usage:{input_tokens:1,output_tokens:1}})}};
+  const claude = fakeTutor(plan);
   const s=createService({config,store:new MemoryStore(),claude});
   await s.ask(user,"a","aventuras_tutor",input);await s.ask(user,"b","aventuras_tutor",input);
   await assert.rejects(s.ask(user,"c","aventuras_tutor",input),{status:429});
@@ -75,9 +76,46 @@ const post = (url, token, device = "b".repeat(64)) => fetch(url, {
   headers: { "content-type": "application/json", "x-device-id": device, ...(token ? { authorization: "Bearer " + token } : {}) },
   body: JSON.stringify(input),
 });
+test("con Sonnet docente el tutor HTTP mantiene Haiku y respeta el presupuesto compartido", async t => {
+  const config = loadConfig({
+    MODEL_TEACHER: "claude-sonnet-5-6",
+    CREA_AVENTURAS_SERVICE_TOKEN: "service-test",
+    MONTHLY_BUDGET_USD: "0.00406",
+  });
+  const calls = [];
+  const store = new MemoryStore();
+  await store.set("spend/2026-12", { micros: 4000, calls: 1 });
+  const service = createService({ config, store, claude: fakeTutor(plan, calls), now: () => new Date("2026-12-22T10:00Z") });
+  const url = await listen(t, createServer({ config, service, authenticate: async () => null }));
+  const answer = await post(url, "service-test");
+  assert.equal(answer.status, 200);
+  assert.deepEqual(await answer.json(), { ok: true, result: plan, model: "claude-haiku-5-5" });
+  assert.deepEqual(calls[0].thinking, { type: "disabled" });
+  assert.equal(calls[0].output_config.format.type, "json_schema");
+  assert.deepEqual(await store.get("spend/2026-12"), { micros: 4060, calls: 2 });
+  const blocked = await post(url, "service-test");
+  assert.equal(blocked.status, 503);
+  assert.equal((await blocked.json()).reason, "budget");
+  assert.equal(calls.length, 1);
+});
+
+test("el tutor valida el esquema antes de comprobar las actividades permitidas", async () => {
+  for (const invalid of [{ ...plan, summary: " " }, { ...plan, choices: [null, ...plan.choices.slice(1)] }]) {
+    await assert.rejects(service(invalid).service.ask(user, "dev", "aventuras_tutor", input), { status: 502, code: "bad_output" });
+  }
+});
+
+test("la ruta ficticia incluye ambas áreas aunque matemáticas aparezca primero", async () => {
+  const config = loadConfig({ MOCK_AI: "1", MODEL_TEACHER: "claude-sonnet-5-6" });
+  const service = createService({ config, store: new MemoryStore() });
+  const { result, model } = await service.ask(user, "dev", "aventuras_tutor", { ...input, candidates: [...input.candidates].reverse() });
+  assert.equal(model, "mock");
+  assert.ok(aventurasTutor.validate(result, input));
+});
+
 function appService(env = {}) {
   const config = loadConfig({ CREA_AVENTURAS_SERVICE_TOKEN: "service-test", CREA_AVENTURAS_APP_TOKEN: "app-test", AUTH_MODE: "google", ...env });
-  const claude = { messages: { parse: async () => ({ stop_reason: "end_turn", parsed_output: plan, usage: { input_tokens: 1, output_tokens: 1 } }) } };
+  const claude = fakeTutor(plan);
   const store = new MemoryStore();
   return { config, store, service: createService({ config, store, claude }) };
 }

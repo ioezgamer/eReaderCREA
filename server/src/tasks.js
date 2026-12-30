@@ -3,6 +3,7 @@
 import { z } from "zod";
 import { aventurasTutor } from "./aventurasTutor.js";
 
+const nonEmpty = z.string().trim().min(1);
 const LEVELS = ["inicial", "primaria_baja", "primaria_alta", "secundaria", "bachillerato", "adultos", "general"];
 
 const SYSTEM_BASE =
@@ -23,11 +24,11 @@ export const TASKS = {
       fileName: z.string().max(300),
       excerpt: z.string().max(6000).optional(),
     }),
-    output: z.object({
-      title: z.string(),
-      author: z.string().nullable(),
-      summary: z.string(),
-      categories: z.array(z.string()).max(3),
+    output: z.strictObject({
+      title: nonEmpty,
+      author: nonEmpty.nullable(),
+      summary: nonEmpty,
+      categories: z.array(nonEmpty).min(1).max(3),
       level: z.enum(LEVELS),
       confidence: z.enum(["low", "medium", "high"]),
     }),
@@ -105,16 +106,16 @@ export const TASKS = {
       chapterTitle: z.string().max(200).optional(),
       grade: z.string().max(60).optional(),
     }),
-    output: z.object({
+    output: z.strictObject({
       questions: z.array(
-        z.object({
+        z.strictObject({
           type: z.enum(["literal", "inferencial", "critica"]),
-          question: z.string(),
-          answer_hint: z.string(),
+          question: nonEmpty,
+          answer_hint: nonEmpty,
         })
-      ).max(10),
-      activities: z.array(z.string()).max(4),
-      vocabulary: z.array(z.object({ word: z.string(), meaning: z.string() })).max(6),
+      ).min(1).max(10),
+      activities: z.array(nonEmpty).min(1).max(4),
+      vocabulary: z.array(z.strictObject({ word: nonEmpty, meaning: nonEmpty })).min(1).max(6),
     }),
     system:
       SYSTEM_BASE +
@@ -131,14 +132,20 @@ export const TASKS = {
 /** Respuestas de ejemplo para probar la app sin gastar créditos (MOCK_AI=1). */
 export function mockResult(task, input) {
   switch (task) {
-    case "aventuras_tutor":
-      return { summary: "Ruta de prueba", choices: [input.candidates[0], input.candidates.find(c => ["matematicas", "patrones"].includes(c.game)), input.candidates[1]].map(c => ({ id: c.id, reason: c.reason })) };
+    case "aventuras_tutor": {
+      const math = c => ["matematicas", "patrones"].includes(c.game);
+      const first = input.candidates[0];
+      const second = input.candidates.find(c => math(c) !== math(first));
+      const third = input.candidates.find(c => c !== first && c !== second);
+      const choices = [first, second, third].filter(Boolean).map(({ id, reason }) => ({ id, reason }));
+      return { summary: "Ruta de prueba", choices };
+    }
     case "book_info": {
       const name = String(input.fileName ?? "Libro").replace(/\.[a-z]+$/i, "");
       const [title, author] = name.includes(" - ") ? name.split(" - ") : [name, null];
       return {
-        title: title.trim(),
-        author: author ? author.trim() : null,
+        title: title.trim() || "Sin título",
+        author: author?.trim() || null,
         summary: `(Ejemplo) Una obra titulada «${title.trim()}». Esta ficha de prueba muestra cómo se verá el resumen automático en el catálogo.`,
         categories: ["Novela"],
         level: "general",

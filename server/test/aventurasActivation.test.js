@@ -1,3 +1,4 @@
+import { fakeTutor } from "./fakeTutor.js";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createActivation, generateCode, normalizeCode, CODE_ALPHABET } from "../src/aventurasActivation.js";
@@ -22,7 +23,7 @@ function setup(env = {}, now = () => new Date("2026-11-12T12:00:00Z")) {
   const config = loadConfig({ CREA_AVENTURAS_SERVICE_TOKEN: "service-test", AUTH_MODE: "google", AVENTURAS_TOKEN_SECRET: SECRET, ...env });
   const store = new MemoryStore();
   const calls = [];
-  const claude = { messages: { parse: async (params) => { calls.push(params); return { stop_reason: "end_turn", parsed_output: plan, usage: { input_tokens: 1, output_tokens: 1 } }; } } };
+  const claude = fakeTutor(plan, calls);
   const service = createService({ config, store, claude });
   const activation = createActivation({ config, store, ServiceError: service.ServiceError, now, log: () => {} });
   const reports = createReports({ config, store, ServiceError: service.ServiceError, now, log: () => {} });

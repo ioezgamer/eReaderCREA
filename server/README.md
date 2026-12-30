@@ -9,7 +9,7 @@ Lo que hace:
 - Limita el uso por dispositivo y por día, y tiene un **tope mensual en dólares**.
 - **Se apaga solo** si Anthropic responde que no hay créditos, si se llega al tope mensual o si pones `AI_ENABLED=false`. La app lo detecta y oculta las funciones de IA; todo lo demás sigue funcionando igual.
 
-Funciones (modelo `claude-haiku-5-5`, la más barata; ~0,10 US$ por millón de tokens de entrada y ~0,50 US$ de salida):
+Por defecto, todas las tareas usan `claude-haiku-5-5`. Solo las guías docentes pueden usar un modelo independiente.
 
 | Tarea | Qué hace | Límite diario por dispositivo |
 |---|---|---|
@@ -22,8 +22,8 @@ Funciones (modelo `claude-haiku-5-5`, la más barata; ~0,10 US$ por millón de t
 
 ```bash
 cd server
-npm install
-npm test          # pruebas automáticas (11)
+npm ci
+npm test          # pruebas locales con datos ficticios y sin llamadas a proveedores
 npm run mock      # servidor de prueba en http://localhost:8787 con respuestas de ejemplo
 ```
 
@@ -91,9 +91,40 @@ Sin `aiBaseUrl` la app usa `https://crea-reader-ai.onrender.com`; para una versi
 | Volver a encender | `... --update-env-vars AI_ENABLED=true` |
 | Cambiar el tope mensual | `... --update-env-vars MONTHLY_BUDGET_USD=100` |
 | Restringir a un cliente OAuth de la app | `... --update-env-vars ALLOWED_AUDIENCES=<ID_DE_CLIENTE_ANDROID>.apps.googleusercontent.com` |
-| Usar otro modelo para docentes | `... --update-env-vars MODEL_TEACHER=claude-sonnet-5-5` (con ajuste de precios en `PRICES`) |
+| Usar Sonnet 5.6 para docentes | `... --update-env-vars MODEL_TEACHER=claude-sonnet-5-6` |
+| Volver al modelo rápido para docentes | `... --remove-env-vars MODEL_TEACHER` |
 
-El gasto se calcula con los tokens que informa Anthropic y los precios de `src/service.js` (se pueden sustituir con la variable `PRICES`, un JSON `{"modelo":[entrada,salida]}` en US$ por millón de tokens). Mira también el gasto real en la consola de Anthropic y fija allí un límite del workspace como segunda barrera.
+### Modelo docente y gasto
+
+En Render, la opción equivalente es definir o quitar `MODEL_TEACHER` en las variables del servicio.
+Solo `teacher_questions` usa esa opción. Dejá `MODEL_FAST` sin definir o en `claude-haiku-5-5`
+para mantener Haiku en fichas, explicaciones, resúmenes y el tutor de CREA Aventuras.
+No hace falta modificar el APK. Para probar sin créditos usá `npm test` o `npm run mock`.
+El modo ficticio devuelve `model: "mock"` y no registra gasto.
+
+| Modelo | Entrada (US$ por millón) | Salida (US$ por millón) |
+|---|---:|---:|
+| Haiku 5.5 (hasta 100 000 tokens de entrada) | 0,10 | 0,50 |
+| Sonnet 5.5 y 5.6 | 2,00 | 10,00 |
+
+Las [tarifas de Anthropic](https://platform.claude.com/docs/en/about-claude/pricing) están en
+`src/service.js`. Para sustituirlas, `PRICES` admite pares de números positivos, por ejemplo
+`{"claude-sonnet-5-6":[2,10]}`. Un modelo sin tarifa válida queda bloqueado antes de llamar al proveedor.
+El gasto incluye los tokens de caché si se informan. El razonamiento ya está incluido en la salida.
+Con 1 000 tokens de entrada y 200 de salida, sin caché, Sonnet suma 4 000 microdólares (US$0,004).
+
+Se mantiene el esfuerzo bajo y el máximo de 1 800 tokens por guía, incluido el razonamiento.
+Según la [guía de migración](https://platform.claude.com/docs/en/models/sonnet-5-6/migration-guide),
+el servidor toma el último bloque de texto al terminar con `end_turn` y valida el JSON con Zod.
+Los rechazos devuelven `422/refused`. Las salidas truncadas, inválidas o con
+`schema_enforcement_failed` devuelven `502/bad_output` sin repetir la generación.
+El presupuesto mensual compartido registra el consumo informado incluso en esos casos.
+Solo una respuesta válida descuenta la cuota diaria de la tarea y de la persona.
+La activación por código de Aventuras conserva su contador previo de intentos.
+
+El presupuesto se comprueba antes de cada solicitud. El costo final se conoce al recibir la respuesta,
+así que la última solicitud y otras ya en curso pueden superar el saldo. Configurá también un límite
+en el espacio de trabajo de Anthropic y mantené los contadores en Redis o Firestore.
 
 ## Privacidad
 

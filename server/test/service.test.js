@@ -21,14 +21,12 @@ function fakeClaude(overrides = {}) {
   return {
     calls,
     messages: {
-      parse: async (params) => {
-        calls.push(params);
-        if (overrides.parse) return overrides.parse(params);
-        return { stop_reason: "end_turn", parsed_output: info, usage: { input_tokens: 1000, output_tokens: 200 } };
-      },
       create: async (params) => {
         calls.push(params);
         if (overrides.create) return overrides.create(params);
+        if (params.output_config.format) {
+          return { stop_reason: "end_turn", content: [{ type: "text", text: JSON.stringify(info) }], usage: { input_tokens: 1000, output_tokens: 200 } };
+        }
         return { stop_reason: "end_turn", content: [{ type: "text", text: "Explicación." }], usage: { input_tokens: 500, output_tokens: 100 } };
       },
     },
@@ -114,9 +112,10 @@ test("AI_ENABLED=false apaga todo", async () => {
   await assert.rejects(service.ask(user, "d", "explain", { mode: "explain", text: "hola" }), { status: 503 });
 });
 
-test("una negativa del modelo no se cobra como respuesta", async () => {
-  const { service } = setup({ claude: fakeClaude({ parse: () => ({ stop_reason: "refusal", parsed_output: null, usage: { input_tokens: 1, output_tokens: 1 } }) }) });
+test("una negativa del modelo no consume cuota diaria", async () => {
+  const { service } = setup({ claude: fakeClaude({ create: () => ({ stop_reason: "refusal", content: [], usage: { input_tokens: 1, output_tokens: 1 } }) }) });
   await assert.rejects(service.ask(user, "d", "book_info", { fileName: "x.epub" }), { status: 422, code: "refused" });
+  assert.equal((await service.status(user, "d")).remaining.book_info, 40);
 });
 
 test("el modo de prueba responde sin llamar a Claude", async () => {

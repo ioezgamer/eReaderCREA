@@ -7,11 +7,16 @@ import { TASKS, mockResult } from "./tasks.js";
 const DEFAULT_PRICES = {
   "claude-haiku-5-5": [0.1, 0.5],
   "claude-sonnet-5-5": [2, 10],
+  "claude-sonnet-5-6": [2, 10],
   "claude-opus-5-5": [4, 20],
 };
 
 export function loadConfig(env = process.env) {
-  const fast = env.MODEL_FAST || "claude-haiku-5-5";
+  const fast = env.MODEL_FAST?.trim() || "claude-haiku-5-5";
+  const monthlyBudgetUsd = Number(env.MONTHLY_BUDGET_USD || 200);
+  if (!Number.isFinite(monthlyBudgetUsd) || monthlyBudgetUsd < 0) {
+    throw new Error("MONTHLY_BUDGET_USD debe ser un número finito no negativo");
+  }
   return {
     aventurasServiceToken: env.CREA_AVENTURAS_SERVICE_TOKEN || "",
     // Llave de la app CREA Aventuras para tablets sin CREA Home (va dentro del APK: bajo privilegio).
@@ -21,8 +26,8 @@ export function loadConfig(env = process.env) {
     authMode: env.AUTH_MODE === "mock" ? "mock" : "google",
     allowedDomains: (env.ALLOWED_DOMAINS || "creanicaragua.org").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean),
     allowedAudiences: (env.ALLOWED_AUDIENCES || "").split(",").map((s) => s.trim()).filter(Boolean),
-    models: { fast, teacher: env.MODEL_TEACHER || fast },
-    monthlyBudgetUsd: Number(env.MONTHLY_BUDGET_USD || 200),
+    models: { fast, teacher: env.MODEL_TEACHER?.trim() || fast },
+    monthlyBudgetUsd,
     userDailyLimit: Number(env.USER_DAILY_LIMIT || 300),
     // CREA Aventuras entra con un token de servicio y una sola identidad para todas las tablets, así que
     // no puede compartir el límite de una persona: tiene su propio tope diario para todo el servicio.
@@ -58,6 +63,54 @@ class ServiceError extends Error {
 
 const dayKey = (now) => now.toISOString().slice(0, 10);
 const monthKey = (now) => now.toISOString().slice(0, 7);
+
+function priceFor(config, model) {
+  const price = config.prices[model];
+  if (!Array.isArray(price) || price.length !== 2 || !price.every(n => Number.isFinite(n) && n > 0)) {
+    // Una tarifa ausente o inválida no debe abaratar la petición ni apagar las otras tareas.
+    throw new ServiceError(503, "unavailable", "Tarifa de IA no configurada", { reason: "misconfigured" });
+  }
+  return price;
+}
+
+function costMicros(model, [priceIn, priceOut], usage) {
+  // output_tokens ya incluye el razonamiento. Las escrituras de 1 h son parte del total de caché.
+  const input = usage?.input_tokens;
+  const output = usage?.output_tokens;
+  const reads = usage?.cache_read_input_tokens ?? 0;
+  const longWrites = usage?.cache_creation?.ephemeral_1h_input_tokens ?? 0;
+  const writes = usage?.cache_creation_input_tokens ?? (longWrites + (usage?.cache_creation?.ephemeral_5m_input_tokens ?? 0));
+  if (![input, output, reads, writes, longWrites].every(n => Number.isSafeInteger(n) && n >= 0) || longWrites > writes) {
+    throw new ServiceError(502, "upstream", "Consumo no válido del servicio de IA");
+  }
+  const readFactor = ["claude-sonnet-5-6", "claude-sonnet-5-5", "claude-opus-5-5"].includes(model) ? 0.05 : 0.1;
+  const tier = model === "claude-haiku-5-5" && input + reads + writes > 100_000 ? 5 : 1;
+  const billableInput = input + reads * readFactor + (writes - longWrites) * 1.25 + longWrites * 2;
+  return Math.round((billableInput * priceIn + output * priceOut) * tier);
+}
+
+function badOutput() {
+  return new ServiceError(502, "bad_output", "Respuesta no válida del modelo");
+}
+
+function readResult(response, structured) {
+  if (response.stop_reason === "refusal") throw new ServiceError(422, "refused", "No se pudo procesar este contenido");
+  // Incluye max_tokens y schema_enforcement_failed, aun si el JSON parece completo.
+  if (response.stop_reason !== "end_turn" || !Array.isArray(response.content)) throw badOutput();
+  const blocks = response.content.filter(block => block?.type === "text");
+  if (!blocks.length || blocks.some(block => typeof block.text !== "string")) throw badOutput();
+  if (structured) {
+    // En Sonnet 5.6 los bloques anteriores pueden contener borradores incompletos.
+    try {
+      return JSON.parse(blocks.at(-1).text);
+    } catch {
+      throw badOutput();
+    }
+  }
+  const text = blocks.map(block => block.text).join("").trim();
+  if (!text) throw badOutput();
+  return text;
+}
 
 export function createService({ config, store, claude, now = () => new Date() }) {
   // Una clave sin workspace propio exige indicar en qué workspace se factura cada petición.
@@ -110,56 +163,47 @@ export function createService({ config, store, claude, now = () => new Date() })
       throw new ServiceError(429, "daily_limit", "Límite diario alcanzado");
     }
 
+    const model = task.model === "teacher" ? config.models.teacher : config.models.fast;
     let result;
-    let usage = { input_tokens: 0, output_tokens: 0 };
-    let model = task.model === "teacher" ? config.models.teacher : config.models.fast;
-
     if (config.mock) {
       result = mockResult(taskName, input);
     } else {
-      ({ result, usage } = await callClaude(client, task, model, input));
+      const price = priceFor(config, model);
+      const response = await callClaude(task, model, input);
+      // El proveedor puede facturar incluso una negativa o JSON truncado. Contar una sola vez.
+      const micros = costMicros(model, price, response.usage);
+      await store.increment(`spend/${day.slice(0, 7)}`, { micros, calls: 1 });
+      result = readResult(response, !!task.output);
     }
 
-    if (task.validate && !task.validate(result, input)) {
-      throw new ServiceError(502, "bad_output", "Ruta no válida del modelo");
+    if (task.output) {
+      const validated = task.output.safeParse(result);
+      if (!validated.success) throw badOutput();
+      result = validated.data;
     }
+    if (task.validate && !task.validate(result, input)) throw badOutput();
 
-    // Contabilidad después de una respuesta correcta.
+    // Solo las respuestas útiles consumen cuota por tarea y persona.
     await store.increment(`use/${day}/${deviceId}`, { [taskName]: 1 });
     await store.increment(`user/${day}/${user.email}`, { total: 1 });
-    const [priceIn, priceOut] = config.prices[model] ?? [1, 5];
-    const micros = Math.round(usage.input_tokens * priceIn + usage.output_tokens * priceOut);
-    await store.increment(`spend/${monthKey(now())}`, { micros, calls: 1 });
-
     return { result, model: config.mock ? "mock" : model };
   }
 
-  async function callClaude(api, task, model, input) {
+  async function callClaude(task, model, input) {
     const params = {
       model,
       max_tokens: task.maxTokens,
       system: task.system,
       messages: [{ role: "user", content: task.user(input) }],
+      output_config: { effort: "low" },
     };
-    // Haiku 5.5 piensa por defecto; para fichas y respuestas cortas se desactiva y se baja el esfuerzo.
+    // Sonnet 5.6 usa razonamiento adaptativo y rechaza thinking.disabled.
     if (model.startsWith("claude-haiku-5")) params.thinking = { type: "disabled" };
-    const outputConfig = { effort: "low" };
-
+    if (task.output) params.output_config.format = zodOutputFormat(task.output);
     try {
-      let response;
-      if (task.output) {
-        response = await api.messages.parse({ ...params, output_config: { ...outputConfig, format: zodOutputFormat(task.output) } });
-        if (response.stop_reason === "refusal") throw new ServiceError(422, "refused", "No se pudo procesar este contenido");
-        if (!response.parsed_output) throw new ServiceError(502, "bad_output", "Respuesta no válida del modelo");
-        return { result: response.parsed_output, usage: response.usage };
-      }
-      response = await api.messages.create({ ...params, output_config: outputConfig });
-      if (response.stop_reason === "refusal") throw new ServiceError(422, "refused", "No se pudo procesar este contenido");
-      const text = response.content.filter((block) => block.type === "text").map((block) => block.text).join("").trim();
-      if (!text) throw new ServiceError(502, "bad_output", "Respuesta vacía del modelo");
-      return { result: text, usage: response.usage };
+      // messages.parse intentaría interpretar cada bloque antes de devolver stop_reason y usage.
+      return await client.messages.create(params);
     } catch (error) {
-      if (error instanceof ServiceError) throw error;
       throw await translateApiError(error);
     }
   }
